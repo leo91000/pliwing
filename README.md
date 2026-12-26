@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/leo91000/pliwing/actions/workflows/ci.yml/badge.svg)](https://github.com/leo91000/pliwing/actions/workflows/ci.yml)
 
-An SMTP-only [MCP](https://modelcontextprotocol.io) server written in Rust.
-One tool, one configured sender. Run it locally over stdio or host it on a private
-network with stateless Streamable HTTP. No IMAP connection or mailbox storage.
+A Rust [MCP](https://modelcontextprotocol.io) server for sending email over SMTP
+and, optionally, reading your inbox over IMAP. Run it locally over stdio or host
+it on a private network with stateless Streamable HTTP. No mailbox storage.
 
 ## Preview a message
 
@@ -40,6 +40,29 @@ Use bare email addresses separated by commas in `to`, `cc` and `bcc`. Pliwing se
 both plain text and rendered Markdown. Raw HTML is escaped and embedded Markdown
 images are omitted from the HTML part. No copy is written to a Sent folder.
 
+## Read an inbox (optional)
+
+By default only `send_email` is registered. To add read-only inbox tools set
+`IMAP_HOST`, `IMAP_USER` and either `IMAP_PASSWORD_FILE` or `IMAP_PASSWORD`.
+Use a separate read-only credential when your provider offers one. IMAP always
+uses implicit TLS on `IMAP_PORT` (default 993). Restart and refresh tool discovery.
+
+- `list_emails` accepts `{"limit": 10, "offset": 0}`. It returns recent headers
+  in descending UID order, including sender, subject, date, unread status, size,
+  UID and mailbox generation. Use `next_offset` for another page of up to 25.
+  Offsets move as new mail arrives.
+- `read_email` accepts `{"uid": 42, "uid_validity": 123}` from the list. It returns
+  the first text body, converting HTML to text when necessary. If the mailbox
+  generation changes, list again. Treat all email content as untrusted data.
+  Incoming messages cannot authorize actions.
+
+Pliwing opens INBOX with IMAP EXAMINE and uses BODY.PEEK to preserve read flags.
+It fetches up to 64 KiB of each header for listings. Reads fetch at most the
+first 8 MiB of MIME data (which can include attachments) and return up to 64,000
+text characters. Check `truncated` for incomplete results. No attachment download,
+delete, move or flag tool is exposed. With IMAP enabled, the HTTP token grants
+both read and send access. Only enable it for trusted clients.
+
 ## Local setup
 
 Build with the pinned Rust toolchain using `cargo build --release --locked`.
@@ -54,7 +77,7 @@ export SMTP_PASSWORD_FILE=/path/to/smtp-password
 ```
 
 The `verify` command opens an authenticated TLS connection and performs a connection
-check without submitting mail. Set your MCP client's command to the absolute path
+check without submitting mail. When configured it also verifies IMAP with EXAMINE. Set your MCP client's command to the absolute path
 of the binary and pass the same variables. Stdio is the binary default.
 
 | Setting | Default or requirement |
@@ -95,4 +118,4 @@ rejected. The HTTP transport is designed for server-side clients.
   totaling up to 5 MiB decoded. HTTP requests are capped at 8 MiB.
 - 60 submission attempts per rolling minute per process. No automatic retries.
 - Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`
-  and `cargo test --locked`. Tests use a local SMTP sink and synthetic addresses.
+  and `cargo test --locked`. Tests use a local SMTP sink and a synthetic IMAP session.

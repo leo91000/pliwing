@@ -15,13 +15,16 @@ use tower::ServiceExt as _;
 const TOKEN: &str = "test-token-for-an-isolated-router-only";
 
 fn server(port: u16) -> Pliwing {
-    Pliwing::new(Mailer {
-        smtp: config::Smtp::builder_dangerous("127.0.0.1")
-            .port(port)
-            .build(),
-        from: "sender@example.org".parse().unwrap(),
-        allowed: vec![],
-    })
+    Pliwing::new(
+        Mailer {
+            smtp: config::Smtp::builder_dangerous("127.0.0.1")
+                .port(port)
+                .build(),
+            from: "sender@example.org".parse().unwrap(),
+            allowed: vec![],
+        },
+        None,
+    )
 }
 
 fn sample() -> Value {
@@ -100,7 +103,7 @@ async fn discover_and_preview_without_smtp() {
 #[test]
 fn sender_and_recipient_policy() {
     let app = server(1);
-    let from = &app.0.mailer.from;
+    let from = &app.state.mailer.from;
     let mut input = sample();
     input["from"] = json!("other@example.org");
     assert!(serde_json::from_value::<Email>(input).is_err());
@@ -131,7 +134,7 @@ fn invalid_inputs_never_compose() {
     ] {
         let mut input = sample();
         input[key] = value;
-        assert!(message(input).compose(&app.0.mailer.from, &[]).is_err());
+        assert!(message(input).compose(&app.state.mailer.from, &[]).is_err());
     }
 }
 
@@ -241,7 +244,110 @@ fn attachment_size_is_bounded() {
         json!([{"filename":"big.bin","content_base64":STANDARD.encode(vec![1;5*1024*1024+1])}]);
     assert!(
         message(input)
-            .compose(&server(1).0.mailer.from, &[])
+            .compose(&server(1).state.mailer.from, &[])
             .is_err()
     );
+}
+
+fn inbox_fixture() -> Inbox {
+    Inbox {
+        host: "unused.invalid".into(),
+        port: 993,
+        user: "test".into(),
+        password: "fixture".into(),
+    }
+}
+
+#[tokio::test]
+async fn inbox_tools_are_opt_in() {
+    let mailer = Arc::try_unwrap(server(1).state).ok().unwrap().mailer;
+    let app = router(Pliwing::new(mailer, Some(inbox_fixture())));
+    let list = rpc(&app, "tools/list", json!({})).await;
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    for name in ["list_emails", "read_email"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+}
+
+// Assert the exact IMAP vocabulary and serve a synthetic multipart-free message.
+async fn fake_inbox(query: Query) -> Result<Value> {
+    let (client, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(server);
+        writer.write_all(b"* OK test server\r\n").await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let (tag, command) = line.split_once(' ').unwrap();
+            let response = match command {
+                cmd if cmd.starts_with("LOGIN ") => format!("{tag} OK login\r\n"),
+                "EXAMINE \"INBOX\"" | "EXAMINE INBOX" => format!(
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 25] valid\r\n{tag} OK [READ-ONLY] ready\r\n"
+                ),
+                "FETCH 1:1 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER]<0.65536>)"
+                | "UID FETCH 7 (UID FLAGS RFC822.SIZE BODY.PEEK[]<0.8388608>)" => {
+                    let head = "From: Ada <ada@example.org>\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\nContent-Type: text/html; charset=utf-8\r\n\r\n";
+                    let full = format!("{head}<p>Hello <b>world</b></p>");
+                    let (section, data) = if command.starts_with("UID") {
+                        ("", full.as_str())
+                    } else {
+                        ("HEADER", head)
+                    };
+                    format!(
+                        "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE {} BODY[{section}]<0> {{{}}}\r\n{data})\r\n{tag} OK done\r\n",
+                        full.len(),
+                        data.len()
+                    )
+                }
+                "LOGOUT" => format!("* BYE done\r\n{tag} OK logout\r\n"),
+                _ => panic!("Unexpected IMAP command {command}"),
+            };
+            writer.write_all(response.as_bytes()).await.unwrap();
+            if command == "LOGOUT" {
+                break;
+            }
+        }
+    });
+    let result = timeout(Duration::from_secs(3), inbox_fixture().run(client, query)).await?;
+    task.await?;
+    result
+}
+
+#[tokio::test]
+async fn examine_and_peek_only() {
+    let list = fake_inbox(Query::List(Page {
+        limit: None,
+        offset: None,
+    }))
+    .await
+    .unwrap();
+    let first = &list["messages"][0];
+    assert_eq!(first["subject"], "Café");
+    assert_eq!(first["from"], "ada@example.org");
+    assert_eq!(first["unread"], true);
+    assert!(first.get("body").is_none());
+    assert_eq!(first["uid_validity"], 25);
+    let msg = fake_inbox(Query::Read(Reference {
+        uid: 7,
+        uid_validity: 25,
+    }))
+    .await
+    .unwrap();
+    assert!(
+        msg["body"].as_str().unwrap().contains("Hello world"),
+        "{msg}"
+    );
+    assert_eq!(msg["truncated"], false);
+}
+
+#[tokio::test]
+async fn stale_uids_are_rejected() {
+    let error = fake_inbox(Query::Read(Reference {
+        uid: 7,
+        uid_validity: 24,
+    }))
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Invalid message reference");
 }

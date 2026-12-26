@@ -81,3 +81,17 @@ pub fn load() -> Result<Mailer> {
         allowed,
     })
 }
+
+pub fn inbox() -> Result<Option<crate::inbox::Inbox>> {
+    if env::var_os("IMAP_HOST").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crate::inbox::Inbox {
+        host: required("IMAP_HOST")?,
+        port: env::var("IMAP_PORT")
+            .unwrap_or_else(|_| "993".into())
+            .parse()?,
+        user: required("IMAP_USER")?,
+        password: secret("IMAP_PASSWORD")?,
+    }))
+}
