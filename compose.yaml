@@ -1,0 +1,25 @@
+services:
+  pliwing:
+    build: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      SMTP_HOST: ${SMTP_HOST:?Set SMTP_HOST}
+      SMTP_FROM: ${SMTP_FROM:?Set SMTP_FROM}
+      SMTP_USER: ${SMTP_USER:?Set SMTP_USER}
+      SMTP_TLS: ${SMTP_TLS:-implicit}
+      SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+      MCP_BIND: 0.0.0.0:8080
+      MCP_TOKEN_SHA256_FILE: /run/secrets/token_sha256
+    secrets: [smtp_password, token_sha256]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/pliwing", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+secrets:
+  smtp_password:
+    file: ./secrets/smtp_password
+  token_sha256:
+    file: ./secrets/token_sha256
